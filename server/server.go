@@ -1,8 +1,8 @@
 package server
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,10 +14,6 @@ import (
 	"github.com/andrei-cloud/anet"
 )
 
-// taskIDSize mirrors the protocol constant in package anet: every request
-// frame carries a 4-byte big-endian task ID that the response must echo.
-const taskIDSize = 4
-
 // burstFlushCap bounds how many bytes one writer flush accumulates before a
 // single syscall. Buffered, batched writes are the measured dominant lever
 // at high connection counts (goperf.dev: ~50x send-side gain at 10K
@@ -26,31 +22,40 @@ const taskIDSize = 4
 const burstFlushCap = 32 * 1024
 
 // Server is an embeddable TCP server speaking the anet framed protocol:
-// [len][taskID][request] in, [len][taskID][response] out.
+// [len][header][request] in, [len][header][response] out.
+// Both the length prefix format and the fixed header length (0..255 bytes,
+// default 4) are configurable through ServerConfig.Frame.
 type Server struct {
-	address         string         // network address to listen on.
-	listener        net.Listener   // TCP listener for incoming connections.
-	config          *ServerConfig  // server configuration options.
-	handler         Handler        // handler to process incoming messages.
-	connMu          sync.RWMutex   // admits connections against Stop (see handleNewConnection).
-	activeConns     sync.Map       // registry of active connections.
-	activeConnCount atomic.Int32   // atomic counter for active connections
-	connWG          sync.WaitGroup // tracks per-connection loops and writers.
-	handlerWG       sync.WaitGroup // tracks per-message handler goroutines.
-	stopChan        chan struct{}  // signals server shutdown.
-	stopping        atomic.Bool    // atomic flag for idempotent shutdown.
-	handlerSem      chan struct{}  // semaphore to limit concurrent handlers.
-	framePool       sync.Pool      // reuse of response frame wrappers.
+	address         string              // network address to listen on.
+	listener        net.Listener        // TCP listener for incoming connections.
+	config          *ServerConfig       // server configuration options.
+	handler         Handler             // handler to process incoming messages.
+	headerHandler   HeaderHandler       // optional cached HeaderHandler from handler.
+	lengthEnc       anet.LengthEncoding // wire length-prefix encoding.
+	lengthSize      int                 // wire length-prefix size in bytes (2 or 4).
+	headerSize      int                 // echoed header size in bytes (0..255).
+	maxMessageSize  int                 // maximum wire frame body size (header + payload).
+	connMu          sync.RWMutex        // admits connections against Stop (see handleNewConnection).
+	activeConns     sync.Map            // registry of active connections.
+	activeConnCount atomic.Int32        // atomic counter for active connections
+	connWG          sync.WaitGroup      // tracks per-connection loops and writers.
+	handlerWG       sync.WaitGroup      // tracks per-message handler goroutines.
+	stopChan        chan struct{}       // signals server shutdown.
+	stopping        atomic.Bool         // atomic flag for idempotent shutdown.
+	handlerSem      chan struct{}       // semaphore to limit concurrent handlers.
+	framePool       sync.Pool           // reuse of response frame wrappers.
 }
 
-// respFrame is one queued response: the writer goroutine stages it onto the
-// connection and then returns orig (the pooled request buffer) to the pool.
+// respFrame is one queued response: the writer goroutine stages
+// [len][orig[:headerSize]][resp] onto the connection and then returns orig
+// (the pooled request buffer) to the pool. Keeping orig alive until staging
+// lets the writer echo any header length (0..255 bytes) directly from the
+// request buffer with zero extra copies or allocations.
 // resp itself is handler-owned, immutable after HandleMessage returned, so
 // the writer may stage it at its own pace.
 type respFrame struct {
-	id   [taskIDSize]byte // task ID echoed from the request
-	resp []byte           // response bytes, handler-owned, read by the writer
-	orig []byte           // pooled request buffer to PutBuffer after staging
+	resp []byte // response bytes, handler-owned, read by the writer
+	orig []byte // pooled request buffer; orig[:headerSize] holds the echoed header
 }
 
 func NewServer(address string, handler Handler, config *ServerConfig) (*Server, error) {
@@ -61,13 +66,24 @@ func NewServer(address string, handler Handler, config *ServerConfig) (*Server, 
 		config = &ServerConfig{}
 	}
 	cfg := *config // never mutate the caller's struct
+	cfg.Frame.HeaderPrefix = bytes.Clone(config.Frame.HeaderPrefix)
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	cfg.applyDefaults()
 
 	s := &Server{
-		address:  address,
-		config:   &cfg,
-		handler:  handler,
-		stopChan: make(chan struct{}),
+		address:        address,
+		config:         &cfg,
+		handler:        handler,
+		lengthEnc:      cfg.Frame.LengthEncoding,
+		lengthSize:     cfg.Frame.LengthPrefixSize(),
+		headerSize:     cfg.Frame.EffectiveHeaderSize(),
+		maxMessageSize: cfg.Frame.EffectiveMaxMessageSize(),
+		stopChan:       make(chan struct{}),
+	}
+	if hh, ok := handler.(HeaderHandler); ok {
+		s.headerHandler = hh
 	}
 	s.framePool.New = func() any { return &respFrame{} }
 
@@ -242,20 +258,23 @@ func (s *Server) connectionLoop(sc *ServerConn) {
 			_ = sc.Conn.SetReadDeadline(time.Now().Add(d))
 		}
 
-		if _, err := io.ReadFull(sc.Conn, sc.hdr[:]); err != nil {
+		if _, err := io.ReadFull(sc.Conn, sc.hdr[:s.lengthSize]); err != nil {
 			return
 		}
 
-		var length uint64
-		switch anet.LENGTHSIZE {
-		case 2:
-			length = uint64(binary.BigEndian.Uint16(sc.hdr[:]))
-		case 4:
-			length = uint64(binary.BigEndian.Uint32(sc.hdr[:]))
+		length, err := s.lengthEnc.DecodeLength(sc.hdr[:s.lengthSize])
+		if err != nil {
+			s.logf("protocol error: invalid frame length: %v", err)
+			return
 		}
 
-		if length < taskIDSize {
-			s.logf("protocol error: message too short")
+		if length < s.headerSize {
+			s.logf("protocol error: message length %d shorter than header size %d", length, s.headerSize)
+			return
+		}
+
+		if length > s.maxMessageSize {
+			s.logf("protocol error: message length %d exceeds max %d", length, s.maxMessageSize)
 			return
 		}
 
@@ -269,10 +288,15 @@ func (s *Server) connectionLoop(sc *ServerConn) {
 			armed = true
 		}
 
-		msg := anet.GetBuffer(int(length))
-		if _, err := io.ReadFull(sc.Conn, msg); err != nil {
-			anet.PutBuffer(msg)
-			return
+		var msg []byte
+		if length > 0 {
+			msg = anet.GetBuffer(length)
+			if _, err := io.ReadFull(sc.Conn, msg); err != nil {
+				anet.PutBuffer(msg)
+				return
+			}
+		} else {
+			msg = []byte{}
 		}
 		if armed {
 			_ = sc.Conn.SetReadDeadline(time.Time{})
@@ -307,16 +331,21 @@ func (s *Server) dispatch(sc *ServerConn, msg []byte) error {
 
 // handleMessage runs the user handler, converts a panic into an error
 // (a panicking handler used to take the process down), and queues exactly
-// one frame or frees the request buffer. frame is [taskID][request] as it
-// arrived; the handler sees only the request part, and the bytes are valid
-// until HandleMessage returns (the writer recycles them after that).
+// one frame or frees the request buffer. frame is [header][request] as it
+// arrived; the handler sees only the request part (plus a read-only header
+// view when implementing HeaderHandler), and the bytes are valid until
+// HandleMessage returns (the writer recycles them after that).
 func (s *Server) handleMessage(sc *ServerConn, frame []byte) {
 	defer s.handlerWG.Done()
 	if s.handlerSem != nil {
 		defer func() { <-s.handlerSem }()
 	}
 
-	resp, err := s.invoke(sc, frame[taskIDSize:])
+	var hdr []byte
+	if s.headerSize > 0 {
+		hdr = frame[:s.headerSize:s.headerSize]
+	}
+	resp, err := s.invoke(sc, hdr, frame[s.headerSize:])
 	if err != nil {
 		s.logf("handler error: %v", err)
 	}
@@ -327,7 +356,6 @@ func (s *Server) handleMessage(sc *ServerConn, frame []byte) {
 	}
 
 	f := s.framePool.Get().(*respFrame)
-	copy(f.id[:], frame[:taskIDSize])
 	f.resp = resp
 	f.orig = frame
 
@@ -341,13 +369,16 @@ func (s *Server) handleMessage(sc *ServerConn, frame []byte) {
 }
 
 // invoke calls the handler with panic protection.
-func (s *Server) invoke(sc *ServerConn, req []byte) (resp []byte, err error) {
+func (s *Server) invoke(sc *ServerConn, header, req []byte) (resp []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			resp = nil
 			err = fmt.Errorf("handler panic: %v", r)
 		}
 	}()
+	if s.headerHandler != nil {
+		return s.headerHandler.HandleMessageWithHeader(sc, header, req)
+	}
 	return s.handler.HandleMessage(sc, req)
 }
 
@@ -382,11 +413,26 @@ func (s *Server) writeLoop(sc *ServerConn) {
 		// frames accumulate into a single write instead of one syscall each.
 		stage = stage[:0]
 		for f != nil {
-			payloadLen := taskIDSize + len(f.resp)
-			stage = append(stage, byte(payloadLen>>8), byte(payloadLen))
-			stage = append(stage, f.id[:]...)
+			payloadLen := s.headerSize + len(f.resp)
+			if payloadLen > s.maxMessageSize {
+				s.logf("protocol error: response length %d exceeds max %d", payloadLen, s.maxMessageSize)
+				s.releaseFrame(f)
+				_ = sc.Conn.Close()
+				return
+			}
+			var err error
+			stage, err = s.lengthEnc.AppendLength(stage, payloadLen)
+			if err != nil {
+				s.logf("protocol error: encode response length %d: %v", payloadLen, err)
+				s.releaseFrame(f)
+				_ = sc.Conn.Close()
+				return
+			}
+			if s.headerSize > 0 {
+				stage = append(stage, f.orig[:s.headerSize]...)
+			}
 			stage = append(stage, f.resp...)
-			s.releaseFrame(f) // resp bytes now copied into stage
+			s.releaseFrame(f) // header + resp bytes now copied into stage
 
 			if len(stage) >= burstFlushCap {
 				break

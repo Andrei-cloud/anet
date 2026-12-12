@@ -4,27 +4,34 @@
 // # Features
 //
 //   - Message framing: Read and Write handle a big-endian LENGTHSIZE-byte
-//     length header and payload framing for byte slices.
+//     length header and payload framing for byte slices. FrameConfig extends
+//     this with configurable length encodings (LengthBinary2, LengthBinary4,
+//     LengthASCII4), fixed correlation/message header sizes (NoHeader or
+//     1..255 bytes, default 4), broker header codecs (HeaderBinary,
+//     HeaderASCIIHex, HeaderASCIIDecimal) with optional static HeaderPrefix,
+//     and MaxMessageSize bounds.
 //   - Connection pool: NewPool creates pools of reusable connections with
 //     context-aware GetWithContext, idle-connection eviction (IdleTimeout,
 //     now actually enforced), background validation, and a lock-free
 //     Put/Close handshake. NewTCPFactory dials connections with the
 //     config's DialTimeout and arms TCP keepalive/NODELAY from it.
 //   - Broker: NewBroker coordinates request dispatch and response matching
-//     with a 4-byte task ID header. Requests are staged into task-owned
-//     frame buffers at submit time, so a single contiguous write goes to
-//     the wire and the caller's payload is never touched after submit.
+//     with a configurable correlation header (default 4-byte big-endian binary).
+//     Requests are staged into task-owned frame buffers at submit time, so a
+//     single contiguous write goes to the wire and the caller's payload is
+//     never touched after submit.
 //   - Asynchronous API: SendAsync and SendAsyncContext submit without
 //     blocking and return a channel on which exactly one Response arrives —
 //     the caller never parks a goroutine waiting for the round-trip.
 //   - Multiplex mode: BrokerConfig.Multiplex gives each pooled connection a
 //     background writer and reader goroutine and correlates responses by
-//     task ID, so a handful of connections carry thousands of outstanding
+//     header ID, so a handful of connections carry thousands of outstanding
 //     requests (bounded by MaxInflightPerConn, which sheds with
 //     ErrQueueFull) without any broker worker goroutines.
 //   - TCP Server: server.NewServer starts an embeddable TCP server that
-//     processes framed messages via a Handler interface, with per-connection
-//     writer batching, handler panic isolation, admission-safe shutdown,
+//     processes framed messages via Handler (or optional server.HeaderHandler
+//     for read-only header inspection), with per-connection writer batching,
+//     zero-copy header echo, handler panic isolation, admission-safe shutdown,
 //     and optional SO_REUSEPORT.
 //
 // # Shutdown guarantees

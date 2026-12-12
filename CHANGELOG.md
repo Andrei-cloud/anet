@@ -4,6 +4,63 @@ All notable changes to `github.com/andrei-cloud/anet` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); this
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-12
+
+Additive configurable framing release — supports variable fixed-width message
+headers (`0` or `1..255` bytes, matching the Thales payShield 9000 v3.4 host
+interface specification), printable ASCII and binary correlation codecs, and
+configurable length prefixes across both `Broker` and `server.Server`, with
+zero breaking changes to `v1.0.0` defaults or allocation budgets.
+
+### Added
+
+- **`anet.FrameConfig`** (`frame.go`) shared across `BrokerConfig.Frame`,
+  `ServerConfig.Frame`, and direct framing helpers (`FrameConfig.Write`,
+  `FrameConfig.Read`, `FrameConfig.ReadPooled`):
+  - **`HeaderSize`**: `0` defaults to `DefaultHeaderSize` (`4`), `NoHeader`
+    (`-1`) selects `0`-byte raw `[Length][Payload]` framing, and `1..255`
+    (`MaxHeaderSize`) sets any fixed header width.
+  - **`LengthEncoding`**: `LengthBinary2` (default, 2-byte big-endian `uint16`),
+    `LengthBinary4` (4-byte big-endian `uint32`, default 16 MiB cap), and
+    `LengthASCII4` (4 zero-padded ASCII decimal digits `"0000"`..`"9999"`), with
+    `Size`, `PutLength`, `AppendLength`, and `DecodeLength` methods.
+  - **`HeaderEncoding`** (Broker): `HeaderBinary` (default), `HeaderASCIIHex`
+    (printable uppercase hex), and `HeaderASCIIDecimal` (printable ASCII digits),
+    plus optional static **`HeaderPrefix`** placed at the start of the header.
+  - **`MaxMessageSize`**: caps wire frame body length (`Header + Payload`) on
+    inbound reads (before buffer allocation) and outbound writes.
+- **`ErrInvalidFrameConfig`** and **`Validate()`** methods on `FrameConfig`,
+  `BrokerConfig`, and `server.ServerConfig`. Invalid `BrokerConfig` combinations
+  (including `Multiplex: true` with `NoHeader` or zero counter bytes) surface
+  `ErrInvalidFrameConfig` from `Start` and all `Send*` methods without changing
+  `NewBroker`'s signature; `server.NewServer` rejects invalid configs upfront.
+- **`server.HeaderHandler` and `server.HeaderHandlerFunc`** (`server/handler.go`):
+  optional additive extension to `server.Handler` giving handlers read-only
+  access to the incoming `m`-byte header slice while `Server` continues to echo
+  it automatically.
+
+### Fixed
+
+- **Server outbound length truncation (`server/server.go`):** `writeLoop`
+  previously wrote a hardcoded 2-byte big-endian length prefix without checking
+  bounds, silently wrapping `uint16` when `headerSize + len(resp) > 65535` (or
+  exceeding `MaxMessageSize`) and desynchronizing the TCP stream. `writeLoop`
+  now enforces `MaxMessageSize` and encodes with `LengthEncoding.AppendLength`,
+  releasing the frame and closing the connection on overflow.
+- **Unbounded inbound allocations for 4-byte length prefixes:** both `Server`
+  and `Broker` enforce `MaxMessageSize` before allocating frame buffers (default
+  16 MiB cap for `LengthBinary4`).
+
+### Performance
+
+Verified via `benchstat` against `v1.0.0` (Apple M5 Max, darwin/arm64, Go 1.27.5,
+`count=3`): **+0.00% allocations** across every benchmark (`Write_Small` 0 B/op
+0 allocs, `FrameConfig.Write` 15.9 ns/op 0 B/op 0 allocs, `Server_Echo_Parallel`
+75 B/op 3 allocs at 0.108 Mmsg/s, `Transport_RoundTrip/Multiplex_2conn` 180 B/op
+4 allocs at 0.229 Mmsg/s, `BrokerSend/Workers_100` 262 B/op 6 allocs). Server
+header echo now reads directly from `respFrame.orig[:s.headerSize]`, removing
+the fixed `[4]byte` copy and shrinking `respFrame` by 8 bytes.
+
 ## [1.0.0] - 2026-09-21
 
 The asynchronous build, released as v1.0.0. Landmarks: the `SendAsync` API,

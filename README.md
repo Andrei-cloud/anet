@@ -25,15 +25,19 @@
 ## Message Framing Protocol
 
 ```
-+-------------------+--------------------+------------------------+
-| Length (2 Bytes)  | Task ID (4 Bytes)  | Payload Data (N Bytes) |
-| BigEndian uint16  | BigEndian uint32   | Application Message    |
-+-------------------+--------------------+------------------------+
++-----------------------+---------------------------+------------------------+
+| Length (2 or 4 Bytes) | Header (0..255 Bytes)     | Payload Data (N Bytes) |
+| default: BE uint16    | default: 4B BE uint32     | Application Message    |
++-----------------------+---------------------------+------------------------+
 ```
 
-1. **Length Header (2 bytes)**: `uint16`, Big-Endian: the size of `Task ID + Payload`. Maximum payload is therefore 65531 bytes (`ErrMaxLenExceeded` beyond that).
-2. **Task ID (4 bytes)**: `uint32` assigned per broker, used to correlate responses with requests (in-order *and* out-of-order).
-3. **Payload (N bytes)**: Raw application data.
+The zero-value `FrameConfig` preserves the `v1.0.0` wire format:
+
+1. **Length Prefix (default `LengthBinary2`, 2 bytes)**: `uint16` Big-Endian counting `Header + Payload` (max 65535 bytes; `ErrMaxLenExceeded` beyond that). Also configurable to `LengthBinary4` (4-byte Big-Endian `uint32`, default 16 MiB cap) or `LengthASCII4` (4-byte zero-padded ASCII decimal `"0000"`..`"9999"`).
+2. **Correlation / Message Header (default `DefaultHeaderSize = 4`)**: Configurable from `1` to `255` bytes (matching Thales payShield 9000 `1–255` character message headers), or disabled via `anet.NoHeader` (`-1`, 0 bytes on the wire for raw `[Length][Payload]` framing).
+   - **Server (`anet/server`)** treats the `m`-byte header as opaque bytes and echoes it back verbatim (ASCII, EBCDIC, or binary) with zero extra allocations. Handlers that also want read-only access to the header can implement `server.HeaderHandler` (or use `server.HeaderHandlerFunc`).
+   - **Broker (`anet`)** supports `HeaderBinary` (default), `HeaderASCIIHex` (printable uppercase hex), and `HeaderASCIIDecimal` (printable ASCII digits), plus an optional static `HeaderPrefix` prepended inside the `m`-byte header.
+3. **Payload (N bytes)**: Raw application data, bounded by `MaxMessageSize - HeaderSize`.
 
 ---
 
@@ -85,7 +89,8 @@ Request dispatch and response correlation.
 
 ### 5. Embeddable TCP Server (`server/`)
 
-- **Handler Interface**: `HandleMessage(conn *ServerConn, req []byte) ([]byte, error)`; a panicking handler is logged, not fatal, and the connection keeps serving.
+- **Handler Interface**: `HandleMessage(conn *ServerConn, req []byte) ([]byte, error)` (plus optional `HeaderHandler` / `HeaderHandlerFunc` for read-only access to the incoming header bytes); a panicking handler is logged, not fatal, and the connection keeps serving.
+- **Configurable Framing & Zero-Copy Header Echo**: `ServerConfig.Frame` configures header length (`NoHeader` or `1..255`, default `4`), length-prefix encoding, and `MaxMessageSize` enforcement on both inbound and outbound frames.
 - **Concurrent Requests, Batched Writes**: handlers run concurrently while a single per-connection writer goroutine batches queued responses into one `write` syscall per burst (no per-response goroutine or write mutex).
 - **Admission-Safe Shutdown**: connections accepted across `Stop` are closed on the spot; `Stop` re-forces closure after its grace period and never leaks a conn/goroutine pair.
 - **Optional `SO_REUSEPORT`** (`ServerConfig.ReusePort`, unix only) for kernel load-balanced scale-out.
@@ -213,7 +218,47 @@ latency, is what the bound buys you.
 
 ---
 
+## Configurable Framing (e.g. HSM / Custom Headers)
+
+Share one `anet.FrameConfig` across server, broker, and direct `Read`/`Write` helpers:
+
+```go
+frame := anet.FrameConfig{
+	HeaderSize:     12,                      // 1..255 bytes, or anet.NoHeader (-1) for 0 bytes
+	LengthEncoding: anet.LengthBinary2,      // 2-byte big-endian uint16 (default)
+	HeaderEncoding: anet.HeaderASCIIDecimal, // Broker generates printable ASCII digits
+	HeaderPrefix:   []byte("SW01"),          // Broker emits "SW0100000001", "SW0100000002", ...
+	MaxMessageSize: 32 * 1024,               // 32 KB per-frame body cap
+}
+
+// Server echoes any 12-byte header verbatim; HeaderHandlerFunc optionally exposes it read-only.
+srv, err := server.NewServer(":1500", server.HeaderHandlerFunc(
+	func(_ *server.ServerConn, hdr, req []byte) ([]byte, error) {
+		return handleCommand(hdr, req)
+	}), &server.ServerConfig{Frame: frame})
+
+// Client Broker matching the same framing (works in both queue and Multiplex modes).
+bcfg := anet.DefaultBrokerConfig()
+bcfg.Multiplex = true
+bcfg.Frame = frame
+broker := anet.NewBroker(pools, 0, nil, bcfg)
+```
+
+---
+
 ## Configuration Reference
+
+### Frame Configuration (`FrameConfig`)
+
+```go
+type FrameConfig struct {
+	HeaderSize     int            // 0 = default (4), anet.NoHeader (-1) = 0 bytes, or 1..255
+	LengthEncoding LengthEncoding // LengthBinary2 (default), LengthBinary4, LengthASCII4
+	HeaderEncoding HeaderEncoding // Broker only: HeaderBinary (default), HeaderASCIIHex, HeaderASCIIDecimal
+	HeaderPrefix   []byte         // Broker only: optional static prefix inside the m-byte header
+	MaxMessageSize int            // Max wire body (Header+Payload); 0 = encoding default (65535 / 9999 / 16 MiB)
+}
+```
 
 ### Pool Configuration (`PoolConfig`)
 
@@ -242,6 +287,7 @@ type BrokerConfig struct {
 	Multiplex          bool          // Per-connection pipelined transport; workers unused (default false)
 	MaxInflightPerConn int           // Outstanding-request bound per connection in Multiplex mode; sheds past it (default 256)
 	CloseTimeout       time.Duration // Upper bound for broker Close to wait for workers (default 10s; negative waits forever)
+	Frame              FrameConfig   // Wire framing config (default: 2B BE binary length, 4B BE binary header)
 }
 ```
 
@@ -258,7 +304,8 @@ type ServerConfig struct {
 	KeepAliveInterval     time.Duration // TCP keepalive on accepted connections (default 30s)
 	Logger                anet.Logger   // Server events (default nil = silent)
 	ReusePort             bool          // SO_REUSEPORT on the listener (unix only, default false)
-	WriteQueueDepth       int           // Queued responses per connection before handlers block (default 64)
+	WriteQueueDepth       int              // Queued responses per connection before handlers block (default 64)
+	Frame                 anet.FrameConfig // Wire framing config (default: 2B BE binary length, 4B echoed header)
 }
 ```
 
@@ -325,7 +372,8 @@ go test -run=^$ -bench=. -benchmem ./...
 | `ErrQuit` | Returned by `Start` when the broker stopped due to `Close`. |
 | `ErrClosing` | The connection pool is closed or shutting down. |
 | `ErrInvalidMsgLength` | Frame length header was invalid. |
-| `ErrMaxLenExceeded` | Payload exceeded the 65531-byte protocol limit. |
+| `ErrMaxLenExceeded` | Payload or frame body exceeded the configured or wire protocol limit. |
+| `ErrInvalidFrameConfig` | Invalid `FrameConfig` or incompatible option combination (e.g. `Multiplex` with `NoHeader`). |
 
 ---
 

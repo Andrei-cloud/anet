@@ -2,13 +2,6 @@ package anet
 
 import "context"
 
-// Constants for task management.
-const (
-	// taskIDSize is the size in bytes of the task ID header.
-	// This must be consistent between broker and server implementations.
-	taskIDSize = 4
-)
-
 // maxFrameRetain is the largest frame-staging buffer a pooled Task keeps for
 // reuse. Frames beyond this size are drawn from the global buffer pool per
 // request and returned after the write, bounding pooled memory to
@@ -39,8 +32,8 @@ type Response struct {
 type Task struct {
 	//nolint:containedctx // Task is queued for cancellation-aware dispatch.
 	ctx      context.Context // caller context; nil means only the broker can cancel
-	id       uint32          // integer identifier for request/response correlation
-	frame    []byte          // fully staged frame [len][taskID][payload], task-owned
+	id       uint64          // integer identifier for request/response correlation
+	frame    []byte          // fully staged frame [len][header][payload], task-owned
 	frameLen int             // valid frame length (frame may be larger)
 	res      chan Response   // per-request delivery channel (cap 1); the Task struct and frame
 	// buffer are pooled, but the channel is allocated fresh per request and dropped on
@@ -48,7 +41,7 @@ type Task struct {
 	// next submitter's stale-entry drain: delivery, recycle, and drain can all complete
 	// before the waiter's select is scheduled, silently swallowing its response. A fresh
 	// channel makes that interleaving impossible (one alloc, ~96 B/op, worth its price).
-	hdr [LENGTHSIZE]byte // response header scratch: task-owned heap bytes, so
+	hdr [maxLengthPrefixSize]byte // response length-prefix scratch: task-owned heap bytes, so
 	// reading it through io.Reader never escapes to a fresh heap allocation (the old
 	// `var hdr [LENGTHSIZE]byte; io.ReadFull(r, hdr[:])` pattern escaped, ~8 B/op).
 	transient bool // frame too large to retain; return to the buffer pool after writing

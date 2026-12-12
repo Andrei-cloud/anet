@@ -33,30 +33,44 @@ ledger · §14 failure model · §15 tests.
 ## 2. Wire protocol
 
 ```
-+-------------------+--------------------+------------------------+
-| Length (2 bytes)  | Task ID (4 bytes)  | Payload (N bytes)      |
-| BigEndian uint16  | BigEndian uint32   | Application message    |
-+-------------------+--------------------+------------------------+
++-----------------------+---------------------------+------------------------+
+| Length (2 or 4 bytes) | Header (0..255 bytes)     | Payload (N bytes)      |
+| default: BE uint16    | default: 4B BE uint32     | Application message    |
++-----------------------+---------------------------+------------------------+
 ```
 
-* `LENGTHSIZE = 2` (exported). The length header counts **Task ID plus
-  payload**: `length = taskIDSize + payloadLen`, where `taskIDSize = 4`.
-* The largest legal payload is `65535 - 4 = 65531` bytes. Anything larger is
-  rejected with `ErrMaxLenExceeded` while the frame is staged. The removed
-  scatter-gather write path instead truncated `uint16(payloadLen)` at
-  65532 bytes, emitting a header that counted 0 payload bytes and
-  desynchronizing the stream.
-* Task IDs come from a per-broker `atomic.Uint32` (`broker.nextID`). They used
-  to come from a package-global counter, which made every broker in a process
-  ping-pong a single cache line.
-* Responses may arrive in any order; correlation is by task ID. Queue mode
-  historically required in-order responses; multiplex mode never does.
-* Server handlers see the request without the task ID. The server strips the
-  4-byte ID before calling `HandleMessage` and re-attaches it to the response.
+The zero-value `FrameConfig` preserves the `v1.0.0` wire format (`LENGTHSIZE = 2`,
+`DefaultHeaderSize = 4`, `HeaderBinary`):
 
-`anet.Write`, `anet.Read`, and `anet.ReadPooled` implement plain
-`[length][payload]` framing. The broker layers the task-ID convention on top
-of that byte stream.
+* **Length prefix (`LengthEncoding`):** `LengthBinary2` (default, 2-byte
+  Big-Endian `uint16`, max 65,535 bytes — matches Thales payShield 9000 TCP/IP),
+  `LengthBinary4` (4-byte Big-Endian `uint32`, default 16 MiB cap to prevent
+  unbounded allocations), or `LengthASCII4` (4 zero-padded ASCII digits
+  `"0000"`..`"9999"`). Counts **Header plus payload**: `length = headerSize + payloadLen`.
+* **Header (`HeaderSize`):** `0` selects `DefaultHeaderSize` (`4`),
+  `NoHeader` (`-1`) disables the header (`0` bytes on the wire for raw
+  `[length][payload]` framing), and `1..255` (`MaxHeaderSize`) sets a fixed
+  header length matching the payShield 9000 specification.
+* **Server header echo:** The server treats the `m`-byte header as opaque bytes
+  (ASCII, EBCDIC, or binary), strips it before invoking `Handler.HandleMessage`
+  (or passes a read-only 3-index slice to `HeaderHandler.HandleMessageWithHeader`),
+  and echoes the exact bytes back from the pooled request buffer on response.
+* **Broker header codecs (`HeaderEncoding` + `HeaderPrefix`):** `HeaderBinary`
+  (default, Big-Endian counter), `HeaderASCIIHex` (printable uppercase hex),
+  and `HeaderASCIIDecimal` (printable ASCII digits), with an optional static
+  `HeaderPrefix` placed at the start of the `m`-byte header. Correlation IDs
+  come from a per-broker `atomic.Uint64` (`broker.nextID`) and are folded via
+  exact bitmask or decimal modulus into the representable counter width before
+  registration, so encode and decode are exact inverses across wrap-around even
+  for 1–2 byte headers. `Multiplex` mode requires at least 1 counter byte.
+* **Frame size bounds (`MaxMessageSize`):** Enforced on inbound reads (before
+  buffer allocation) and outbound writes in both `Server` and `Broker`,
+  preventing OOM on 4-byte length prefixes and preventing silent `uint16`
+  length truncation on oversized responses.
+
+`anet.Write`, `anet.Read`, and `anet.ReadPooled` remain unchanged as plain
+2-byte `[length][payload]` helpers; `FrameConfig.Write`, `FrameConfig.Read`,
+and `FrameConfig.ReadPooled` provide the configurable equivalents.
 
 ---
 
@@ -65,6 +79,7 @@ of that byte stream.
 | File | Component | Responsibility |
 | :-- | :-- | :-- |
 | `bufferpool.go` | Buffer pool | Power-of-two `[]byte` recycling, 32 B to 64 KB. |
+| `frame.go` | Configurable framing | `FrameConfig`, `LengthEncoding`, `HeaderEncoding`, validation, zero-alloc codecs, `FrameConfig` Read/Write helpers. |
 | `utils.go` | Framing | `Write`, `Read`, `ReadPooled`, `RingBuffer`, length sentinels. |
 | `pool.go` | Connection pool | Reusable connections, idle eviction, validation, `NewTCPFactory` dialing. |
 | `task.go` | Task | One request in flight: identity, staged frame, delivery channel. |
@@ -558,12 +573,14 @@ reader's `Done` only runs after its last `Add`, so waiting `connWG` first and
 
 ### 9.3 The reader, buffer ownership, and two-phase deadlines
 
-The reader loop reads the 2-byte header into `ServerConn.hdr` — a field of
-the heap-allocated connection struct, so the slice passed to `io.ReadFull`
-never escapes (the old per-message stack array did, at ~8 B/op). It then
-allocates the frame body from the buffer pool (`anet.GetBuffer`) and hands
-`frame[taskIDSize:]` — the request without its task ID — to a handler
-goroutine.
+The reader loop reads the 2- or 4-byte length prefix into `ServerConn.hdr[:s.lengthSize]`
+— a fixed `[4]byte` field of the heap-allocated connection struct, so the slice
+passed to `io.ReadFull` never escapes (the old per-message stack array did, at
+~8 B/op). It validates `s.headerSize <= length <= s.maxMessageSize` before
+allocating the frame body from the buffer pool (`anet.GetBuffer`), then hands
+`frame[s.headerSize:]` — the request without its message header — to a handler
+goroutine (and a read-only 3-index `frame[:s.headerSize:s.headerSize]` slice if
+the handler implements `HeaderHandler`).
 
 The read deadline is two-phase, mirroring the broker's write/read split:
 
@@ -592,14 +609,19 @@ that connection's reader rather than growing goroutines without bound; and
 `handleMessage` runs the user handler behind a `recover`: a panic is logged
 as `handler panic`, produces no response, and the connection keeps serving
 (it used to take the process down). On success it stages a pooled `respFrame`
-carrying `{id, resp, orig}` — `orig` being the pooled request buffer — and
-sends its pointer to the connection's `writeCh`.
+carrying `{resp, orig}` — `orig` being the pooled request buffer, whose leading
+`orig[:s.headerSize]` bytes hold the incoming header untouched (zero extra
+copies or allocations for any header length `0..255`) — and sends its pointer
+to the connection's `writeCh`.
 
 The single writer per connection:
 
 1. Receives one frame, then non-blockingly drains further queued frames,
-   appending `[len][id][resp]` for each into one reusable staging buffer up
-   to `burstFlushCap` (32 KB).
+   verifying `s.headerSize + len(f.resp) <= s.maxMessageSize` and appending
+   `[len][orig[:s.headerSize]][resp]` for each into one reusable staging buffer
+   up to `burstFlushCap` (32 KB). Outbound responses exceeding `maxMessageSize`
+   release the frame and close the connection instead of truncating the length
+   prefix.
 2. Arms the write deadline once and issues **one `Conn.Write` per batch**.
    An idle connection still flushes each frame immediately (latency is never
    traded for batching); a stuck writer is cut off by the deadline.
@@ -747,7 +769,7 @@ queue sheds 36–103 submissions per burst at capacity where multiplex sheds
 
 ---
 
-*Document revision: v1.0.0. Benchmarks measured on Apple M5 Max,
-darwin/arm64, Go 1.27.1, `count=3`; aggregate throughput is the `Mmsg/s`
+*Document revision: v1.1.0. Benchmarks measured on Apple M5 Max,
+darwin/arm64, Go 1.27.5, `count=3`; aggregate throughput is the `Mmsg/s`
 metric reported by `BenchmarkTransport_RoundTrip`,
 `BenchmarkSendAsync_FireHundred`, and `BenchmarkServer_Echo_Parallel`.*

@@ -1,8 +1,8 @@
 package anet
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -63,6 +63,31 @@ type BrokerConfig struct {
 	// canceling, so a wedged connection can never hang shutdown.
 	// Zero means the default (10s); a negative value waits indefinitely.
 	CloseTimeout time.Duration
+	// Frame configures wire length-prefix and correlation-header framing.
+	// Zero value preserves v1.0.0 framing (2-byte BE binary length, 4-byte
+	// BE binary correlation header).
+	Frame FrameConfig
+}
+
+// Validate checks BrokerConfig fields, including Frame and Multiplex invariants.
+func (c *BrokerConfig) Validate() error {
+	if c == nil {
+		return nil
+	}
+	if err := c.Frame.Validate(); err != nil {
+		return err
+	}
+	if c.Multiplex {
+		hdrSize := c.Frame.EffectiveHeaderSize()
+		if hdrSize == 0 {
+			return fmt.Errorf("%w: multiplex mode requires a non-zero header size", ErrInvalidFrameConfig)
+		}
+		if len(c.Frame.HeaderPrefix) >= hdrSize {
+			return fmt.Errorf("%w: multiplex mode requires at least 1 counter byte (header size %d, prefix len %d)",
+				ErrInvalidFrameConfig, hdrSize, len(c.Frame.HeaderPrefix))
+		}
+	}
+	return nil
 }
 
 // Broker sends framed requests over pooled connections and matches
@@ -109,8 +134,10 @@ type broker struct {
 	logger   Logger
 	closing  atomic.Bool
 	config   *BrokerConfig
+	frame    frameSpec     // pre-validated framing specification
+	initErr  error         // non-nil when BrokerConfig validation failed
 	poolIdx  atomic.Uint32 // atomic pool selection index
-	nextID   atomic.Uint32 // per-broker task ID source (was a package-global: false sharing across brokers)
+	nextID   atomic.Uint64 // per-broker task ID source (was a package-global: false sharing across brokers)
 	taskPool sync.Pool     // Pool for Task structs
 
 	// Worker lifecycle accounting. sync.WaitGroup is deliberately NOT used
@@ -189,9 +216,22 @@ func NewBroker(p []Pool, n int, l Logger, config *BrokerConfig) Broker {
 	} else {
 		// Normalize a copy so caller structs stay immutable to us.
 		cfg := *config
+		cfg.Frame.HeaderPrefix = bytes.Clone(config.Frame.HeaderPrefix)
 		cfg.applyDefaults()
 		config = &cfg
 	}
+
+	var (
+		spec    frameSpec
+		initErr error
+	)
+	if err := config.Validate(); err != nil {
+		initErr = err
+		spec, _ = compileFrameSpec(FrameConfig{})
+	} else {
+		spec, initErr = compileFrameSpec(config.Frame)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	b := &broker{
@@ -202,6 +242,8 @@ func NewBroker(p []Pool, n int, l Logger, config *BrokerConfig) Broker {
 		cancel:       cancel,
 		logger:       l,
 		config:       config,
+		frame:        spec,
+		initErr:      initErr,
 	}
 
 	b.taskPool = sync.Pool{
@@ -262,6 +304,9 @@ func (b *broker) SendAsyncContext(ctx context.Context, req *[]byte) (<-chan Resp
 // caller holds only the result channel; on error the task was never enqueued
 // and is recycled here.
 func (b *broker) submit(ctx context.Context, req *[]byte) (<-chan Response, error) {
+	if b.initErr != nil {
+		return nil, b.initErr
+	}
 	if b.closing.Load() {
 		return nil, ErrClosingBroker
 	}
@@ -326,6 +371,9 @@ func (b *broker) wait(res <-chan Response, ctx context.Context) ([]byte, error) 
 
 // Start launches worker goroutines to process requests.
 func (b *broker) Start() error {
+	if b.initErr != nil {
+		return b.initErr
+	}
 	eg := &errgroup.Group{}
 	b.logger.Infof("Broker starting with %d workers...", b.workers)
 
@@ -482,35 +530,45 @@ func (b *broker) handleConnection(task *Task, wr PoolItem) error {
 // readResponse reads one framed response using the task-owned header
 // scratch (no per-read header escape) and delivers it with correlation.
 func (b *broker) readResponse(task *Task, conn net.Conn) error {
-	if _, err := io.ReadFull(conn, task.hdr[:]); err != nil {
+	lenSize := b.frame.lengthSize
+	if _, err := io.ReadFull(conn, task.hdr[:lenSize]); err != nil {
 		return fmt.Errorf("reading from connection: %w", err)
 	}
 
-	var length uint64
-	switch LENGTHSIZE {
-	case 2:
-		length = uint64(binary.BigEndian.Uint16(task.hdr[:]))
-	case 4:
-		length = uint64(binary.BigEndian.Uint32(task.hdr[:]))
-	default:
-		return fmt.Errorf("unsupported header size: %d", LENGTHSIZE)
+	length, err := b.frame.lengthEnc.DecodeLength(task.hdr[:lenSize])
+	if err != nil {
+		return err
 	}
 
-	if length < taskIDSize {
+	hdrSize := b.frame.headerSize
+	if length < hdrSize {
 		return errors.New("response too short")
 	}
-
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(conn, payload); err != nil {
-		return fmt.Errorf("reading from connection: %w", err)
+	if length > b.frame.maxMsgSize {
+		return ErrMaxLenExceeded
 	}
 
-	respTaskID := binary.BigEndian.Uint32(payload[:taskIDSize])
-	if respTaskID != task.id {
-		return fmt.Errorf("task ID mismatch: expected %d, got %d", task.id, respTaskID)
+	var payload []byte
+	if length > 0 {
+		payload = make([]byte, length)
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			return fmt.Errorf("reading from connection: %w", err)
+		}
+	} else {
+		payload = []byte{}
 	}
 
-	b.deliver(task, Response{Payload: payload[taskIDSize:]})
+	if hdrSize > 0 {
+		respTaskID, ok := b.frame.decodeHeader(payload[:hdrSize])
+		if !ok {
+			return errors.New("invalid response header")
+		}
+		if b.frame.counterBytes > 0 && respTaskID != task.id {
+			return fmt.Errorf("task ID mismatch: expected %d, got %d", task.id, respTaskID)
+		}
+	}
+
+	b.deliver(task, Response{Payload: payload[hdrSize:]})
 	return nil
 }
 
@@ -546,11 +604,7 @@ func (b *broker) recycleTask(task *Task) {
 	b.taskPool.Put(task)
 }
 
-// maxPayloadLen is the largest request payload the 2-byte length header can
-// describe once the task ID is included in the frame.
-const maxPayloadLen = (1 << (8 * LENGTHSIZE)) - 1 - taskIDSize
-
-// newTask stages a complete frame ([len][id][payload]) into task-owned
+// newTask stages a complete frame ([len][header][payload]) into task-owned
 // storage. The payload is copied once, here, in the submitter's own
 // goroutine: after submit neither workers nor pipelines ever read caller
 // memory, which closes the caller-reuse-after-cancel data race that the old
@@ -562,10 +616,12 @@ func (b *broker) newTask(ctx context.Context, r *[]byte) (*Task, error) {
 	}
 	// Bound the frame before writing the header: the old writev path
 	// truncated uint16(payloadLen) at 65532 and desynchronized the stream.
-	if payloadLen > maxPayloadLen {
+	if payloadLen > b.frame.maxPayload {
 		return nil, ErrMaxLenExceeded
 	}
-	frameLen := LENGTHSIZE + taskIDSize + payloadLen
+	lenSize := b.frame.lengthSize
+	hdrSize := b.frame.headerSize
+	frameLen := lenSize + hdrSize + payloadLen
 
 	optimize := b.config.OptimizeMemory
 	var task *Task
@@ -578,7 +634,10 @@ func (b *broker) newTask(ctx context.Context, r *[]byte) (*Task, error) {
 	// would let a drainer swallow a live waiter's response.
 	task.res = make(chan Response, 1)
 
-	id := b.nextID.Add(1)
+	var id uint64
+	if b.frame.counterBytes > 0 {
+		id = b.frame.normalizeID(b.nextID.Add(1))
+	}
 
 	// Grow or restage the frame buffer as needed.
 	if cap(task.frame) < frameLen {
@@ -599,16 +658,16 @@ func (b *broker) newTask(ctx context.Context, r *[]byte) (*Task, error) {
 	}
 	frame := task.frame[:frameLen]
 
-	payloadLenAfterID := taskIDSize + payloadLen
-	switch LENGTHSIZE {
-	case 2:
-		binary.BigEndian.PutUint16(frame[0:2], uint16(payloadLenAfterID))
-	case 4:
-		binary.BigEndian.PutUint32(frame[0:4], uint32(payloadLenAfterID))
+	wireBodyLen := hdrSize + payloadLen
+	if err := b.frame.lengthEnc.PutLength(frame[:lenSize], wireBodyLen); err != nil {
+		b.recycleTask(task)
+		return nil, err
 	}
-	binary.BigEndian.PutUint32(frame[LENGTHSIZE:LENGTHSIZE+taskIDSize], id)
+	if hdrSize > 0 {
+		b.frame.encodeHeader(frame[lenSize:lenSize+hdrSize], id)
+	}
 	if payloadLen > 0 {
-		copy(frame[LENGTHSIZE+taskIDSize:], *r)
+		copy(frame[lenSize+hdrSize:], *r)
 	}
 
 	task.frameLen = frameLen

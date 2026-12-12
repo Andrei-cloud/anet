@@ -45,6 +45,18 @@ type ServerConfig struct {
 	// WriteQueueDepth bounds queued responses per connection; handlers
 	// block past it (backpressure). Default is 64.
 	WriteQueueDepth int
+	// Frame configures wire length-prefix and message-header framing.
+	// Zero value preserves v1.0.0 framing (2-byte BE binary length, 4-byte
+	// echoed message header, 65535-byte max frame body).
+	Frame anet.FrameConfig
+}
+
+// Validate checks ServerConfig fields, including Frame invariants.
+func (c *ServerConfig) Validate() error {
+	if c == nil {
+		return nil
+	}
+	return c.Frame.Validate()
 }
 
 func (c *ServerConfig) applyDefaults() {

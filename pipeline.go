@@ -1,7 +1,6 @@
 package anet
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +37,7 @@ type pipeline struct {
 	b       *broker
 	wch     chan *Task       // staged frames awaiting write (cap = maxInflight)
 	pmu     sync.Mutex       // guards pending, writing
-	pending map[uint32]*Task // outstanding requests by task ID (reader correlation)
+	pending map[uint64]*Task // outstanding requests by correlation ID (reader correlation)
 	writing *Task            // task whose frame is inside conn.Write (failAll skips it)
 	dead    atomic.Bool      // stream state lost; no further submits accepted
 	quit    chan struct{}    // closed once by failAll: exits both goroutines
@@ -51,7 +50,7 @@ func newPipeline(b *broker, conn net.Conn) *pipeline {
 		conn:    conn,
 		b:       b,
 		wch:     make(chan *Task, b.config.MaxInflightPerConn),
-		pending: make(map[uint32]*Task, 16),
+		pending: make(map[uint64]*Task, 16),
 		quit:    make(chan struct{}),
 	}
 	pl.wg.Add(2)
@@ -183,7 +182,9 @@ func (pl *pipeline) readLoop() {
 
 	// Header scratch allocated once per connection: a stack array flowing
 	// into conn.Read would escape on every response.
-	hdr := make([]byte, LENGTHSIZE)
+	lenSize := b.frame.lengthSize
+	hdrSize := b.frame.headerSize
+	hdr := make([]byte, lenSize)
 
 	for {
 		// Bound response reads while requests are outstanding; leave idle
@@ -201,18 +202,17 @@ func (pl *pipeline) readLoop() {
 			return
 		}
 
-		var length uint64
-		switch LENGTHSIZE {
-		case 2:
-			length = uint64(binary.BigEndian.Uint16(hdr))
-		case 4:
-			length = uint64(binary.BigEndian.Uint32(hdr))
-		default:
-			pl.fail(fmt.Errorf("unsupported header size: %d", LENGTHSIZE))
+		length, err := b.frame.lengthEnc.DecodeLength(hdr)
+		if err != nil {
+			pl.fail(err)
 			return
 		}
-		if length < taskIDSize {
+		if length < hdrSize {
 			pl.fail(errors.New("response too short"))
+			return
+		}
+		if length > b.frame.maxMsgSize {
+			pl.fail(ErrMaxLenExceeded)
 			return
 		}
 
@@ -222,7 +222,11 @@ func (pl *pipeline) readLoop() {
 			return
 		}
 
-		id := binary.BigEndian.Uint32(payload[:taskIDSize])
+		id, ok := b.frame.decodeHeader(payload[:hdrSize])
+		if !ok {
+			pl.fail(errors.New("invalid response header"))
+			return
+		}
 		pl.pmu.Lock()
 		task := pl.pending[id]
 		if task != nil {
@@ -236,7 +240,7 @@ func (pl *pipeline) readLoop() {
 			continue
 		}
 
-		b.deliver(task, Response{Payload: payload[taskIDSize:]})
+		b.deliver(task, Response{Payload: payload[hdrSize:]})
 		b.recycleTask(task)
 	}
 }
