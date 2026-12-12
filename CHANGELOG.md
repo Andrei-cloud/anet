@@ -4,6 +4,12 @@ All notable changes to `github.com/andrei-cloud/anet` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); this
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-12
+
+### Fixed
+
+- **`server/reuseport_unix.go` Linux compilation**: replaced `syscall.SO_REUSEPORT` (not defined in Go's frozen `syscall` package on Linux) with `golang.org/x/sys/unix` (`unix.SetsockoptInt`, `unix.SOL_SOCKET`, `unix.SO_REUSEPORT`), restoring cross-platform builds across Linux, Darwin, and BSD targets.
+
 ## [1.1.0] - 2026-12-12
 
 Additive configurable framing release — supports variable fixed-width message

@@ -4,6 +4,8 @@ package server
 
 import (
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // setReusePort arms SO_REUSEPORT so the kernel load-balances incoming
@@ -13,7 +15,7 @@ import (
 func setReusePort(_, _ string, c syscall.RawConn) error {
 	var sockErr error
 	if err := c.Control(func(fd uintptr) {
-		sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEPORT, 1)
+		sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
 	}); err != nil {
 		return err
 	}
